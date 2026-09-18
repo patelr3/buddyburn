@@ -1,0 +1,293 @@
+name: Deploy Production
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'services/api/**'
+      - 'apps/web/**'
+      - 'packages/shared/**'
+      - 'package.json'
+      - 'yarn.lock'
+      - 'tsconfig*.json'
+      - '**/Dockerfile'
+      - '.dockerignore'
+      - 'infra/**'
+      - '.github/workflows/**'
+      - 'scripts/deploy-prod.sh'
+      - 'scripts/integration-test.sh'
+      - 'playwright.config.ts'
+      - 'tests/e2e/smoke.spec.ts'
+  workflow_dispatch:
+    inputs:
+      api_image:
+        description: 'Rollback: full approved API @sha256 reference (requires web_image)'
+        required: false
+        type: string
+      web_image:
+        description: 'Rollback: full approved web @sha256 reference (requires api_image)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+# Serialize the entire release, including smoke tests; never cancel a running apply.
+concurrency:
+  group: production-release
+  cancel-in-progress: false
+
+env:
+  ACR_LOGIN_SERVER: burnbuddyacr.azurecr.io
+  ACR_NAME: burnbuddyacr
+  TF_IN_AUTOMATION: 'true'
+  TF_INPUT: 'false'
+
+jobs:
+  request:
+    name: Validate release request
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require main and validate paired rollback references
+        env:
+          API_IMAGE: ${{ inputs.api_image }}
+          WEB_IMAGE: ${{ inputs.web_image }}
+          READY: ${{ vars.TERRAFORM_PRODUCTION_READY }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "::error::Production releases must run from main."; exit 1; }
+          if [[ -n "$API_IMAGE" || -n "$WEB_IMAGE" ]]; then
+            if [[ ! "$API_IMAGE" =~ ^burnbuddyacr\.azurecr\.io/burnbuddy/api@sha256:[a-f0-9]{64}$ ||
+                  ! "$WEB_IMAGE" =~ ^burnbuddyacr\.azurecr\.io/burnbuddy/web@sha256:[a-f0-9]{64}$ ]]; then
+              echo "::error::Provide both approved, complete digest references."
+              exit 1
+            fi
+          fi
+          if [[ "$READY" != true ]]; then
+            echo "Production deployment is disabled pending operator-reviewed, no-op Terraform adoption." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  quality:
+    needs: request
+    if: vars.TERRAFORM_PRODUCTION_READY == 'true'
+    uses: ./.github/workflows/quality.yml
+
+  mobile:
+    needs: request
+    if: vars.TERRAFORM_PRODUCTION_READY == 'true'
+    uses: ./.github/workflows/test-mobile.yml
+
+  images:
+    name: Release image (${{ matrix.service }})
+    needs: [quality, mobile]
+    if: vars.TERRAFORM_PRODUCTION_READY == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: api
+            dockerfile: services/api/Dockerfile
+          - service: web
+            dockerfile: apps/web/Dockerfile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Build both release images or verify rollback digests
+        env:
+          SERVICE: ${{ matrix.service }}
+          DOCKERFILE: ${{ matrix.dockerfile }}
+          API_IMAGE: ${{ inputs.api_image }}
+          WEB_IMAGE: ${{ inputs.web_image }}
+        run: |
+          set -euo pipefail
+          az acr login --name "$ACR_NAME"
+          image="$API_IMAGE"
+          if [[ "$SERVICE" == web ]]; then image="$WEB_IMAGE"; fi
+          if [[ -n "$image" ]]; then
+            # Verify the immutable rollback image still exists in the approved registry.
+            docker manifest inspect "$image" >/dev/null
+          else
+            args=()
+            if [[ "$SERVICE" == web ]]; then
+              for pair in \
+                NEXT_PUBLIC_FIREBASE_API_KEY:firebase-web-api-key \
+                NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN:firebase-web-auth-domain \
+                NEXT_PUBLIC_FIREBASE_PROJECT_ID:firebase-web-project-id \
+                NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET:firebase-web-storage-bucket \
+                NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID:firebase-web-messaging-sender-id \
+                NEXT_PUBLIC_FIREBASE_APP_ID:firebase-web-app-id; do
+                value=$(az keyvault secret show --vault-name buddyburn-prod-kv --name "${pair#*:}" --query value -o tsv)
+                [[ -n "$value" ]] || { echo "::error::Missing Firebase web build configuration."; exit 1; }
+                echo "::add-mask::$value"
+                args+=(--build-arg "${pair%%:*}=$value")
+              done
+              args+=(--build-arg NEXT_PUBLIC_API_URL=https://burnbuddy-api.arayosun.com)
+            fi
+            tag="${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            repository="burnbuddy/$SERVICE"
+            docker build -f "$DOCKERFILE" "${args[@]}" -t "$ACR_LOGIN_SERVER/$repository:$tag" .
+            az acr login --name "$ACR_NAME"
+            docker push "$ACR_LOGIN_SERVER/$repository:$tag"
+            digest=$(az acr repository show --name "$ACR_NAME" --image "$repository:$tag" --query digest -o tsv)
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "::error::Registry returned an invalid image digest."; exit 1; }
+            image="$ACR_LOGIN_SERVER/$repository@$digest"
+          fi
+          mkdir -p release-images
+          printf '%s\n' "$image" > "release-images/$SERVICE.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: production-image-${{ matrix.service }}
+          path: release-images/${{ matrix.service }}.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    name: Plan and apply adopted production infrastructure
+    needs: images
+    if: vars.TERRAFORM_PRODUCTION_READY == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      ARM_USE_OIDC: 'true'
+      ARM_USE_AZUREAD: 'true'
+      TFSTATE_RESOURCE_GROUP: ${{ vars.TFSTATE_RESOURCE_GROUP }}
+      TFSTATE_STORAGE_ACCOUNT: ${{ vars.TFSTATE_STORAGE_ACCOUNT }}
+      TFSTATE_CONTAINER: ${{ vars.TFSTATE_CONTAINER }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3.1.2
+        with:
+          terraform_version: 1.10.5
+          terraform_wrapper: false
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          pattern: production-image-*
+          path: release-images
+          merge-multiple: true
+      - name: Prepare nonsecret inventory and immutable image configuration
+        env:
+          TF_PRODUCTION_CONFIG_JSON: ${{ vars.TF_PRODUCTION_CONFIG_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p .terraform-release
+          python3 - <<'PY'
+          import json, os, pathlib, re
+          config = json.loads(os.environ["TF_PRODUCTION_CONFIG_JSON"])
+          if not isinstance(config, dict) or not config:
+              raise SystemExit("TF_PRODUCTION_CONFIG_JSON must be a nonempty inventory object")
+          for service in ("api", "web"):
+              image = pathlib.Path(f"release-images/{service}.txt").read_text().strip()
+              if not re.fullmatch(rf"burnbuddyacr\.azurecr\.io/burnbuddy/{service}@sha256:[a-f0-9]{{64}}", image):
+                  raise SystemExit(f"Invalid {service} image artifact")
+              # tfvars take precedence over TF_VAR; never allow inventory to override release digests.
+              config.pop(f"{service}_image", None)
+              with open(os.environ["GITHUB_ENV"], "a") as environment:
+                  environment.write(f"TF_VAR_{service}_image={image}\n")
+          pathlib.Path(".terraform-release/production.tfvars.json").write_text(json.dumps(config))
+          PY
+      - name: Initialize production state with OIDC and Azure AD authentication
+        run: |
+          set -euo pipefail
+          : "${ARM_CLIENT_ID:?}" "${ARM_TENANT_ID:?}" "${ARM_SUBSCRIPTION_ID:?}"
+          : "${TFSTATE_RESOURCE_GROUP:?}" "${TFSTATE_STORAGE_ACCOUNT:?}" "${TFSTATE_CONTAINER:?}"
+          terraform -chdir=infra/terraform init -input=false -lockfile=readonly \
+            -backend-config="resource_group_name=$TFSTATE_RESOURCE_GROUP" \
+            -backend-config="storage_account_name=$TFSTATE_STORAGE_ACCOUNT" \
+            -backend-config="container_name=$TFSTATE_CONTAINER" \
+            -backend-config="key=production.tfstate" \
+            -backend-config="use_oidc=true" \
+            -backend-config="use_azuread_auth=true"
+      - name: Reject missing adoption and create a saved production plan
+        run: |
+          set -euo pipefail
+          umask 077
+          terraform -chdir=infra/terraform state list > .terraform-release/state-addresses.txt
+          [[ -s .terraform-release/state-addresses.txt ]] || { echo "::error::Production state is empty; operator adoption is required."; exit 1; }
+          terraform -chdir=infra/terraform plan -input=false -lock-timeout=5m \
+            -var-file="$GITHUB_WORKSPACE/.terraform-release/production.tfvars.json" \
+            -out="$GITHUB_WORKSPACE/.terraform-release/production.tfplan"
+          terraform -chdir=infra/terraform show -json \
+            "$GITHUB_WORKSPACE/.terraform-release/production.tfplan" > .terraform-release/production-plan.json
+      - name: Refuse creation, deletion, replacement, or incomplete adoption
+        run: |
+          python3 - <<'PY'
+          import json, pathlib
+          plan = json.loads(pathlib.Path(".terraform-release/production-plan.json").read_text())
+          changes = plan.get("resource_changes", [])
+          managed = [r for r in changes if r.get("mode") == "managed"]
+          if not managed:
+              raise SystemExit("No adopted managed resources found")
+          rejected = [
+              r["address"] for r in managed
+              if r["change"]["actions"] not in (["no-op"], ["update"])
+              or r["change"].get("importing")
+          ]
+          if rejected:
+              raise SystemExit("Automatic releases allow only adopted updates/no-ops: " + ", ".join(rejected))
+          addresses = set(pathlib.Path(".terraform-release/state-addresses.txt").read_text().splitlines())
+          required = {
+              'azurerm_container_app.apps["api"]',
+              'azurerm_container_app.apps["web"]',
+              "azurerm_container_app_environment.production",
+          }
+          if not required <= addresses:
+              raise SystemExit("Production apps/environment have not all been adopted")
+          if not required <= {r["address"] for r in managed}:
+              raise SystemExit("Production apps/environment are missing from the plan")
+          missing = {r["address"] for r in managed} - addresses
+          if missing:
+              raise SystemExit("Resources missing from adopted state: " + ", ".join(sorted(missing)))
+          print(f"Verified {len(managed)} adopted resources; no creation, deletion, or replacement.")
+          PY
+      - name: Apply the exact saved and checked plan
+        run: terraform -chdir=infra/terraform apply -input=false -lock-timeout=5m "$GITHUB_WORKSPACE/.terraform-release/production.tfplan"
+      - name: Remove local plan and inventory files
+        if: always()
+        run: rm -rf .terraform-release
+
+  smoke:
+    name: Production custom-domain smoke tests
+    needs: deploy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify production API
+        run: bash scripts/integration-test.sh
+        env:
+          BASE_URL: https://burnbuddy-api.arayosun.com
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: yarn
+      - run: yarn install --frozen-lockfile
+      - run: yarn playwright install --with-deps chromium
+      # Select only the unauthenticated smoke project: no signup/setup or data mutation.
+      - name: Verify production web
+        run: yarn playwright test --project=smoke
+        env:
+          CI: 'true'
+          BASE_URL: https://burnbuddy.arayosun.com
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: production-smoke-results
+          path: |
+            test-results/
+            playwright-report/
+          retention-days: 7

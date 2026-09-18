@@ -1,0 +1,87 @@
+# This is NOT an apply-ready inventory. Verify every value against live Azure.
+# Copy to production.tfvars (ignored); inject api_image/web_image via TF_VAR_*.
+# Never apply to create replacements: import all existing resources first.
+# Terraform import accepts -var-file=production.tfvars and a quoted address.
+# Example ADDRESS ONLY: 'azurerm_container_app.apps["api"]'
+# Obtain its full ARM ID from Azure inventory, not a guessed import block.
+subscription_id                  = "<production-subscription-uuid>"
+production_resource_group_name   = "buddyburn-prod"
+acr_resource_group_name          = "<existing-registry-resource-group>"
+key_vault_resource_group_name    = "buddyburn-prod"
+api_public_url                   = "https://burnbuddy-api.arayosun.com"
+
+# Supply actual deployed/build-pushed digests, never :latest or commit tags.
+# Adoption of live tagged images needs a SEPARATELY APPROVED normalization:
+# resolve each CURRENT live tag to its current ACR digest, import all resources,
+# and review a saved plan changing ONLY image references to those same-content
+# digests. Reject unrelated drift/replacement. Apply that approved plan, verify
+# live behavior, then require a fresh no-op plan before enabling automation.
+# No tag-validation bypass is provided, including during adoption.
+# api_image = "burnbuddyacr.azurecr.io/burnbuddy/api@sha256:<64-lowercase-hex>"
+# web_image = "burnbuddyacr.azurecr.io/burnbuddy/web@sha256:<64-lowercase-hex>"
+
+# Verify identity type and ALL user-assigned identity ARM IDs before importing.
+identities = {
+  api = { type = "SystemAssigned", identity_ids = [] }
+  web = { type = "SystemAssigned", identity_ids = [] }
+}
+
+# Baseline from Bicep, NOT evidence of the live configuration.
+# Inventory revision mode, inactive revision retention and ALL traffic splits.
+# Abort migration if live apps use extra containers, probes, volumes, Dapr,
+# networking, unsupported scaling rules or other unmodeled features.
+# Model those features first; never approve a plan that silently removes them.
+app_settings = {
+  api = {
+    cpu = 0.5, memory = "1Gi", min_replicas = 0, max_replicas = 5, http_concurrent_requests = 50
+    revision_mode = "Single", max_inactive_revisions = 100
+    traffic_weights = [{ percentage = 100, latest_revision = true }]
+  }
+  web = {
+    cpu = 0.5, memory = "1Gi", min_replicas = 0, max_replicas = 5, http_concurrent_requests = 50
+    revision_mode = "Single", max_inactive_revisions = 100
+    traffic_weights = [{ percentage = 100, latest_revision = true }]
+  }
+}
+workload_profiles = {}
+resource_tags = { logs = {}, environment = {}, api = {}, web = {}, uploads = {} }
+
+# Verify these maps against live apps. Do not paste secret VALUES.
+# Mandatory API Firebase/OTEL/USDA/Replicate secret references are built in.
+# The existing deployment workflow sets FIREBASE_PROJECT_ID as a plain,
+# non-secret value. If live inventory confirms that, set:
+# additional_environment_variables = { api = { FIREBASE_PROJECT_ID = "<live-project-id>" }, web = {} }
+# This suppresses only that default env secretRef without removing app secrets.
+# Override additional_key_vault_secrets entries when live URLs are versioned or
+# use different managed identities. Extra secret env entries override defaults.
+# If live app secrets omit any of the five baseline secrets, stop and model the
+# exact secret inventory before cutover; do not approve adding them by accident.
+additional_environment_variables        = { api = {}, web = {} }
+additional_secret_environment_variables = { api = {}, web = {} }
+additional_key_vault_secrets             = { api = {}, web = {} }
+
+# Use the actual environment certificate or managedCertificate ARM IDs.
+# Existing certificate resources remain externally owned, not uploaded again.
+# Import bindings as ...managed["hostname"] or ...uploaded["hostname"].
+# Import ID: <container-app-ARM-ID>/customDomainName/<hostname>
+custom_domains = {
+  "burnbuddy-api.arayosun.com" = {
+    app            = "api"
+    certificate_id = "<full-live-certificate-ARM-ID>"
+    managed        = true # VERIFY certificate type, do not assume
+  }
+  "burnbuddy.arayosun.com" = {
+    app            = "web"
+    certificate_id = "<full-live-certificate-ARM-ID>"
+    managed        = true
+  }
+}
+
+# Look up existing role assignments by principal, scope AND role definition.
+# Import the real IDs; do not fabricate UUIDs or create duplicate grants.
+role_assignment_names = {
+  api_acr       = "<existing-assignment-uuid>"
+  web_acr       = "<existing-assignment-uuid>"
+  api_key_vault = "<existing-assignment-uuid>"
+  api_uploads   = "<existing-assignment-uuid>"
+}

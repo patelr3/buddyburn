@@ -1,0 +1,12 @@
+# AFTER bootstrap apply and RBAC propagation, copy to backend.tf (gitignored).
+# Run init -migrate-state with resource_group_name/storage_account_name/
+# container_name from bootstrap_backend_config (operator-only container, NOT
+# the application backend_config). Keep this local backend.tf thereafter;
+# every future bootstrap run must use the same remote bootstrap.tfstate.
+# Verify remote state before securely removing local state/backups.
+terraform {
+  backend "azurerm" {
+    key              = "bootstrap.tfstate"
+    use_azuread_auth = true
+  }
+}

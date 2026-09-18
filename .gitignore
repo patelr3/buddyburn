@@ -23,3 +23,20 @@ specs/tla/tla2tools.jar
 .github/hooks/
 __pycache__/
 state.json
+
+# Terraform state, credentials, saved plans, and local inventory (lockfiles are tracked)
+**/.terraform/
+**/*.tfstate
+**/*.tfstate.*
+**/*.tfplan
+**/tfplan
+**/tfplan.*
+**/*.plan
+**/*.tfvars
+**/*.tfvars.json
+!**/*.tfvars.example
+**/crash.log
+**/crash.*.log
+.terraform-tools/
+/.terraform-release/
+infra/bootstrap/backend.tf

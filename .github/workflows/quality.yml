@@ -7,9 +7,20 @@ on:
       - 'services/api/**'
       - 'apps/web/**'
       - 'packages/shared/**'
+      - 'package.json'
+      - 'yarn.lock'
+      - '**/Dockerfile'
+      - '.dockerignore'
+      - 'tsconfig*.json'
+      - 'infra/**'
+      - '.github/workflows/**'
   pull_request:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   quality:
@@ -34,3 +45,27 @@ jobs:
 
       - name: Run API tests
         run: yarn workspace api test
+
+  terraform:
+    name: Terraform validation (${{ matrix.root }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        root: [infra/terraform, infra/bootstrap]
+    defaults:
+      run:
+        working-directory: ${{ matrix.root }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3.1.2
+        with:
+          terraform_version: 1.10.5
+          terraform_wrapper: false
+      - name: Check Terraform formatting
+        run: terraform fmt -check -recursive
+      - name: Initialize without backend or Azure credentials
+        run: terraform init -backend=false -input=false -lockfile=readonly
+      - name: Validate Terraform configuration
+        run: terraform validate
+      - name: Run credential-free mocked infrastructure tests
+        run: terraform test

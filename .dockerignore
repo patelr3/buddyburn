@@ -15,6 +15,16 @@ dist/
 .env.local
 .env.*.local
 
+# Infrastructure state, plans, and local configuration
+**/.terraform/
+**/*.tfstate*
+**/*.tfplan
+**/*.tfvars
+**/*.tfvars.json
+**/*.tfbackend
+**/plan.json
+.terraform-release/
+
 # Expo artifacts
 .expo/
 *.expo.*

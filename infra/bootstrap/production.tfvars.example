@@ -1,0 +1,10 @@
+# Example only. Inventory/approval required. Copy to an ignored *.tfvars file.
+subscription_id            = "<production-subscription-uuid>"
+location                   = "<approved-region>"
+state_resource_group_name  = "<dedicated-production-state-resource-group>"
+state_storage_account_name = "<new-globally-unique-state-account>"
+state_container_name       = "tfstate"
+bootstrap_state_container_name = "bootstrap-state"
+operator_principal_ids     = ["<operator-entra-object-id>"]
+deploy_principal_ids       = ["<existing-oidc-service-principal-object-id>"]
+tags                       = {}

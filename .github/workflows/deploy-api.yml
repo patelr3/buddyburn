@@ -19,6 +19,8 @@ env:
 
 jobs:
   deploy-prod:
+    # Transitional writer: disabled permanently when Terraform adoption is approved.
+    if: vars.TERRAFORM_PRODUCTION_READY != 'true' && github.ref == 'refs/heads/main'
     name: Deploy API to Production
     runs-on: ubuntu-latest
     environment: production

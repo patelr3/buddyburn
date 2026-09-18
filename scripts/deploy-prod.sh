@@ -1,67 +1,24 @@
 #!/usr/bin/env bash
-# scripts/deploy-prod.sh — Local production deploy to Azure Container Apps
-#
-# Prerequisites:
-#   - Azure CLI installed and logged in (az login)
-#   - Docker running locally
-#   - AZURE_SUBSCRIPTION_ID set in environment or ~/.azure/config
-#
-# Usage:
-#   ./scripts/deploy-prod.sh [IMAGE_TAG]
-#
-#   IMAGE_TAG defaults to the current git short SHA.
-#
-# Required environment variables (or set defaults below):
-#   ACR_NAME              Azure Container Registry name (default: burnbuddyacr)
-#   AZURE_RESOURCE_GROUP  Resource group (default: buddyburn-prod)
-#   API_APP_NAME          API Container App name (default: buddyburn-prod-api)
-#   WEB_APP_NAME          Web Container App name (default: buddyburn-prod-web)
-
+# Production has one writer: the serialized GitHub Actions Terraform workflow.
+# Usage: ./scripts/deploy-prod.sh [API_DIGEST_REF WEB_DIGEST_REF]
+# Omit both arguments to rebuild both images; supply both to roll back a release.
 set -euo pipefail
 
-ACR_NAME="${ACR_NAME:-burnbuddyacr}"
-ACR_LOGIN_SERVER="${ACR_NAME}.azurecr.io"
-AZURE_RESOURCE_GROUP="${AZURE_RESOURCE_GROUP:-buddyburn-prod}"
-API_APP_NAME="${API_APP_NAME:-buddyburn-prod-api}"
-WEB_APP_NAME="${WEB_APP_NAME:-buddyburn-prod-web}"
-TAG="${1:-$(git rev-parse --short HEAD)}"
+if [[ $# != 0 && $# != 2 ]]; then
+  echo "Usage: $0 [burnbuddyacr.azurecr.io/burnbuddy/api@sha256:<digest> burnbuddyacr.azurecr.io/burnbuddy/web@sha256:<digest>]" >&2
+  exit 2
+fi
 
-echo "==> Deploying tag: $TAG"
-echo "==> Resource group: $AZURE_RESOURCE_GROUP"
+args=()
+if [[ $# == 2 ]]; then
+  if [[ ! "$1" =~ ^burnbuddyacr\.azurecr\.io/burnbuddy/api@sha256:[a-f0-9]{64}$ ||
+        ! "$2" =~ ^burnbuddyacr\.azurecr\.io/burnbuddy/web@sha256:[a-f0-9]{64}$ ]]; then
+    echo "Rollback requires both complete immutable image references from the approved production repositories." >&2
+    exit 2
+  fi
+  args=(-f "api_image=$1" -f "web_image=$2")
+fi
 
-echo ""
-echo "==> Logging in to ACR..."
-az acr login --name "$ACR_NAME"
-
-echo ""
-echo "==> Building and pushing API image..."
-docker build \
-  -f services/api/Dockerfile \
-  -t "$ACR_LOGIN_SERVER/burnbuddy/api:$TAG" \
-  .
-docker push "$ACR_LOGIN_SERVER/burnbuddy/api:$TAG"
-
-echo ""
-echo "==> Building and pushing web image..."
-docker build \
-  -f apps/web/Dockerfile \
-  -t "$ACR_LOGIN_SERVER/burnbuddy/web:$TAG" \
-  .
-docker push "$ACR_LOGIN_SERVER/burnbuddy/web:$TAG"
-
-echo ""
-echo "==> Deploying API to Container App..."
-az containerapp update \
-  --name "$API_APP_NAME" \
-  --resource-group "$AZURE_RESOURCE_GROUP" \
-  --image "$ACR_LOGIN_SERVER/burnbuddy/api:$TAG"
-
-echo ""
-echo "==> Deploying web to Container App..."
-az containerapp update \
-  --name "$WEB_APP_NAME" \
-  --resource-group "$AZURE_RESOURCE_GROUP" \
-  --image "$ACR_LOGIN_SERVER/burnbuddy/web:$TAG"
-
-echo ""
-echo "==> Deploy complete! Tag: $TAG"
+command -v gh >/dev/null || { echo "Install GitHub CLI and authenticate with gh auth login." >&2; exit 1; }
+echo "Requesting a main-branch production release; Terraform readiness and quality gates remain mandatory."
+gh workflow run deploy-production.yml --ref main "${args[@]}"
