@@ -133,6 +133,12 @@ The automatic path refuses empty/unadopted state and any planned creation,
 deletion, replacement, or import. Future infrastructure additions must first go
 through a separately reviewed operator plan/apply while releases are paused.
 Do not bypass the guard or flip readiness back to resume legacy writers.
+It also requires both applications to route **100% of traffic to the latest
+revision**. A pinned historical revision or traffic split would otherwise let
+image deployment and smoke checks succeed while users still receive old code.
+The adoption configuration can preserve existing routing, but any transition
+to latest-revision routing requires a separate reviewed operator change before
+enabling automatic releases. Do not silently change traffic during import.
 
 Use **Deploy Production** (`deploy-production.yml`) on `main`, or the local
 wrapper (GitHub CLI authentication required):
@@ -185,6 +191,10 @@ to guess imports or create a replacement production stack.
    operator-only normalization plan changing **only** those two image references
    to equivalent digests. Reject unrelated changes and re-plan to a no-op
    afterward. This is not an automatic migration step.
+   Verify that both apps route 100% of traffic to their latest revision. If the
+   inventory instead shows pinned revisions or split traffic, resolve the rollout
+   policy through a separate reviewed change and obtain a fresh no-op plan;
+   automatic releases deliberately reject those configurations.
 6. **Enable the new writer.** After recording approval of the no-op plan, configure
    the workflow inputs below, set `TERRAFORM_PRODUCTION_READY=true`, and dispatch
    the release workflow on `main`. Keep legacy workflows disabled throughout.

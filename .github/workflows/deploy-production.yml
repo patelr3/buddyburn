@@ -253,6 +253,26 @@ jobs:
           missing = {r["address"] for r in managed} - addresses
           if missing:
               raise SystemExit("Resources missing from adopted state: " + ", ".join(sorted(missing)))
+          by_address = {r["address"]: r for r in managed}
+          for service in ("api", "web"):
+              address = f'azurerm_container_app.apps["{service}"]'
+              after = by_address[address]["change"].get("after") or {}
+              ingress = after.get("ingress") or []
+              weights = ingress[0].get("traffic_weight") if len(ingress) == 1 else None
+              if (
+                  not weights
+                  or any(
+                      type(weight.get("percentage")) is not int
+                      or not 0 <= weight["percentage"] <= 100
+                      or (weight["percentage"] > 0 and weight.get("latest_revision") is not True)
+                      for weight in weights
+                  )
+                  or sum(weight["percentage"] for weight in weights) != 100
+              ):
+                  raise SystemExit(
+                      f"{service} must route 100% of traffic to the latest revision before automatic releases; "
+                      "pinned, partial, or unknown routing requires a separately reviewed operator transition"
+                  )
           print(f"Verified {len(managed)} adopted resources; no creation, deletion, or replacement.")
           PY
       - name: Apply the exact saved and checked plan
